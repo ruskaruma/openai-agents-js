@@ -63,6 +63,11 @@ export const realtimeToolCallItem = z.object({
   itemId: z.string(),
   previousItemId: z.string().nullable().optional(),
   type: z.literal('function_call'),
+  callId: z.string().optional(),
+  /**
+   * The conversation item ID of this call's output, once the server has added the output.
+   */
+  outputItemId: z.string().optional(),
   status: z.enum(['in_progress', 'completed', 'incomplete']),
   arguments: z.string(),
   name: z.string(),

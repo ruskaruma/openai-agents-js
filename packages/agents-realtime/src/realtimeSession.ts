@@ -65,6 +65,8 @@ import { RealtimeAgent } from './realtimeAgent';
 import { RealtimeSessionEventTypes } from './realtimeSessionEvents';
 import type { ApiKey, RealtimeTransportLayer } from './transportLayer';
 import type {
+  ConnectionStatus,
+  TransportEvent,
   TransportLayerOutputTextDelta,
   TransportLayerResponseStarted,
   TransportLayerTranscriptDelta,
@@ -76,6 +78,7 @@ import {
   getLastTextFromAudioOutputMessage,
   hasWebRTCSupport,
   realtimeApprovalItemToApprovalItem,
+  toHistoryRestoreItems,
   updateRealtimeHistory,
 } from './utils';
 import logger from './logger';
@@ -420,6 +423,7 @@ export class RealtimeSession<
   >();
   #history: RealtimeItem[] = [];
   #shouldIncludeAudioData: boolean;
+  #historyRestored = false;
   #interruptedByGuardrail: Record<string, boolean> = {};
   #activeResponseId: string | undefined;
   #responseGeneration = 0;
@@ -1686,6 +1690,25 @@ export class RealtimeSession<
     );
   }
 
+  #applyHistoryItem(event: RealtimeItem) {
+    const isNew = !this.#history.some((item) => item.itemId === event.itemId);
+    this.#history = updateRealtimeHistory(
+      this.#history,
+      event,
+      this.#shouldIncludeAudioData,
+    );
+    this.#context.context.history = this.#history;
+    if (isNew) {
+      const addedItem = this.#history.find(
+        (item) => item.itemId === event.itemId,
+      );
+      if (addedItem) {
+        this.emit('history_added', addedItem);
+      }
+    }
+    this.emit('history_updated', this.#history);
+  }
+
   #setEventListeners() {
     this.#transport.on('*', (event) => {
       this.emit('transport_event', event);
@@ -1707,6 +1730,26 @@ export class RealtimeSession<
             type: 'error',
             error: err,
           });
+        }
+      }
+      if (
+        event.type === 'conversation.item.added' &&
+        event.item?.type === 'function_call_output'
+      ) {
+        // The server assigns the output's item ID. Keep it so restoreHistory() can reuse it.
+        const call = this.#history.find(
+          (item) =>
+            item.type === 'function_call' && item.callId === event.item.call_id,
+        );
+        if (call?.type === 'function_call') {
+          try {
+            this.#applyHistoryItem({ ...call, outputItemId: event.item.id });
+          } catch (err) {
+            this.emit('error', {
+              type: 'error',
+              error: err,
+            });
+          }
         }
       }
     });
@@ -1827,24 +1870,7 @@ export class RealtimeSession<
 
     this.#transport.on('item_update', (event) => {
       try {
-        const isNew = !this.#history.some(
-          (item) => item.itemId === event.itemId,
-        );
-        this.#history = updateRealtimeHistory(
-          this.#history,
-          event,
-          this.#shouldIncludeAudioData,
-        );
-        this.#context.context.history = this.#history;
-        if (isNew) {
-          const addedItem = this.#history.find(
-            (item) => item.itemId === event.itemId,
-          );
-          if (addedItem) {
-            this.emit('history_added', addedItem);
-          }
-        }
-        this.emit('history_updated', this.#history);
+        this.#applyHistoryItem(event);
       } catch (err) {
         this.emit('error', {
           type: 'error',
@@ -2093,6 +2119,7 @@ export class RealtimeSession<
     // passed directly here in the future we could merge them). For now it's a no-op.
 
     this.#history = [];
+    this.#historyRestored = false;
     this.emit('history_updated', this.#history);
   }
 
@@ -2110,6 +2137,116 @@ export class RealtimeSession<
       updatedHistory = newHistory;
     }
     this.#transport.resetHistory(this.#history, updatedHistory);
+  }
+
+  /**
+   * Restores saved history into a fresh conversation, for example when reconnecting after a
+   * dropped connection. Take the copy to restore before calling `connect()`, which clears
+   * `session.history`. Call `restoreHistory()` once per connection, right after `connect()`, and
+   * send no audio or messages until it resolves: on WebRTC, call `session.mute(true)` before
+   * `connect()` and `session.mute(false)` once `restoreHistory()` resolves; on WebSocket, hold back
+   * `sendAudio()`. Joining an existing call with `connect({ callId })` is not a fresh conversation.
+   *
+   * A completed function call is restored with its original `itemId`, `callId` and
+   * `outputItemId`, so the model sees it as answered, and restoring runs no tool. The model can
+   * still call a tool again later, so a tool with side effects needs its own deduplication, keyed
+   * on the operation rather than the call ID. When saved history lacks these IDs, the application
+   * supplies them: any unique values of up to 32 characters.
+   *
+   * Resolves once the server has added every item. Rejects if the server rejects an item or the
+   * connection closes first. The conversation is then incomplete and should be discarded: call
+   * `session.close()`, then after the next `connect()` restore the same copy again, not
+   * `session.history`, which now holds only part of it. If the server rejected an item, fix that
+   * item first.
+   *
+   * @param history - The saved history, in conversation order.
+   */
+  async restoreHistory(history: RealtimeItem[]): Promise<void> {
+    if (this.#historyRestored || this.#history.length > 0) {
+      throw new UserError(
+        'restoreHistory() restores into a fresh conversation, once per connection.',
+      );
+    }
+    const items = toHistoryRestoreItems(history);
+    if (items.length === 0) {
+      return;
+    }
+    this.#historyRestored = true;
+
+    const calls = history.filter((item) => item.type === 'function_call');
+    const pending = new Set(items.map((item) => item.id));
+    const eventIds = new Set<string>();
+    await new Promise<void>((resolve, reject) => {
+      const finish = (error?: Error) => {
+        this.#transport.off('*', onEvent);
+        this.#transport.off('connection_change', onConnectionChange);
+        if (error) {
+          reject(error);
+        } else {
+          resolve();
+        }
+      };
+      const onEvent = (event: TransportEvent) => {
+        if (event.type === 'error' && eventIds.has(event.error?.event_id)) {
+          finish(
+            new Error(
+              `The server rejected an item from restoreHistory(), so discard this conversation: ${event.error.message}`,
+            ),
+          );
+          return;
+        }
+        if (
+          event.type !== 'conversation.item.added' ||
+          !pending.delete(event.item?.id)
+        ) {
+          return;
+        }
+        // Settle first, so a throwing history listener cannot leave the promise pending.
+        if (pending.size === 0) {
+          finish();
+        }
+        // A call joins the local history once its output is in the conversation too.
+        const call = calls.find(
+          (item) =>
+            item.type === 'function_call' &&
+            item.outputItemId === event.item.id,
+        );
+        if (call?.type === 'function_call') {
+          try {
+            this.#applyHistoryItem(call);
+          } catch (err) {
+            this.emit('error', {
+              type: 'error',
+              error: err,
+            });
+          }
+        }
+      };
+      const onConnectionChange = (status: ConnectionStatus) => {
+        if (status === 'disconnected') {
+          finish(
+            new Error(
+              'The connection closed before restoreHistory() finished, so discard this conversation.',
+            ),
+          );
+        }
+      };
+      this.#transport.on('*', onEvent);
+      this.#transport.on('connection_change', onConnectionChange);
+      try {
+        items.forEach((item, index) => {
+          const eventId = `restore_${index}`;
+          eventIds.add(eventId);
+          this.#transport.sendEvent({
+            type: 'conversation.item.create',
+            event_id: eventId,
+            item,
+          });
+        });
+      } catch (error) {
+        finish(error as Error);
+      }
+    });
   }
 
   /**

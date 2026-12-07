@@ -1033,6 +1033,7 @@ export abstract class OpenAIRealtimeBase
         itemId: toolCall.id,
         previousItemId: toolCall.previousItemId,
         type: 'function_call',
+        callId: toolCall.callId,
         status: 'completed',
         arguments: toolCall.arguments,
         name: toolCall.name,

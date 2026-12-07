@@ -149,6 +149,89 @@ export function diffRealtimeHistory(
 }
 
 /**
+ * Converts saved history into the conversation items that restore it, in order. A completed
+ * function call becomes the call followed by its output, both under their original IDs.
+ * Throws before anything is sent when an item cannot be restored that way.
+ * @param history - The saved history.
+ * @returns The conversation items to create.
+ */
+export function toHistoryRestoreItems(
+  history: RealtimeItem[],
+): Record<string, any>[] {
+  const items: Record<string, any>[] = [];
+  for (const item of history) {
+    if (hasAssistantOutputAudio(item)) {
+      throw new UserError(
+        `Assistant output_audio history item ${item.itemId} cannot be replayed through OpenAI Realtime. Convert its transcript to output_text content or remove the item before calling restoreHistory().`,
+      );
+    }
+    // The Realtime API requires audio bytes in input_audio content. History saved without audio
+    // (the default) keeps only the transcript.
+    if (
+      item.type === 'message' &&
+      item.role === 'user' &&
+      item.content.some((part) => part.type === 'input_audio' && !part.audio)
+    ) {
+      throw new UserError(
+        `User input_audio history item ${item.itemId} has no audio data, so it cannot be replayed through OpenAI Realtime. Convert its transcript to input_text content or remove the item before calling restoreHistory().`,
+      );
+    }
+    if (item.type === 'message') {
+      items.push({
+        type: 'message',
+        id: item.itemId,
+        role: item.role,
+        content: item.content,
+        ...(item.role !== 'system' && item.status
+          ? { status: item.status }
+          : {}),
+      });
+    } else if (item.type === 'function_call') {
+      if (item.status !== 'completed' || typeof item.output !== 'string') {
+        throw new UserError(
+          `restoreHistory() cannot restore function call ${item.itemId} because it did not complete with an output. Remove it before restoring. Its tool may already have run, so a tool with side effects needs its own deduplication.`,
+        );
+      }
+      if (!item.callId || !item.outputItemId) {
+        throw new UserError(
+          `restoreHistory() cannot restore function call ${item.itemId} without both a callId and an outputItemId. Supply the missing IDs before restoring: any unique values of up to 32 characters.`,
+        );
+      }
+      items.push(
+        {
+          type: 'function_call',
+          id: item.itemId,
+          call_id: item.callId,
+          name: item.name,
+          arguments: item.arguments,
+        },
+        {
+          type: 'function_call_output',
+          id: item.outputItemId,
+          call_id: item.callId,
+          output: item.output,
+        },
+      );
+    } else {
+      throw new UserError(
+        `restoreHistory() cannot restore '${item.type}' item ${item.itemId}. Remove it before restoring.`,
+      );
+    }
+  }
+  // Acknowledgements are matched by item ID, so every created item needs its own.
+  const ids = new Set<string>();
+  for (const item of items) {
+    if (ids.has(item.id)) {
+      throw new UserError(
+        `restoreHistory() found item ID ${item.id} more than once. Every itemId and outputItemId must be unique.`,
+      );
+    }
+    ids.add(item.id);
+  }
+  return items;
+}
+
+/**
  * Check if the browser supports WebRTC.
  * @returns True if WebRTC is supported, false otherwise.
  */
